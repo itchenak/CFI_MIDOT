@@ -684,6 +684,11 @@ def write_to_sheet(
 
     Assumes the sheet is already created and has the first two rows filled with headers and data.
     """
+    if batch_num < 1:
+        raise ValueError("batch_num must be positive")
+    if not values_to_write:
+        return
+
     service = build("sheets", "v4", credentials=credentials)
 
     # Retrieve the sheet's current row count
@@ -698,7 +703,8 @@ def write_to_sheet(
     max_rows = sheet_info["properties"]["gridProperties"]["rowCount"]
 
     # Calculate batch size and prepare for writing in batches
-    batch_size = len(values_to_write) // batch_num or batch_num
+    # Round up so the batches cover trailing rows as well.
+    batch_size = (len(values_to_write) + batch_num - 1) // batch_num
     counter = count()
 
     for n in range(batch_num):
@@ -814,12 +820,13 @@ def upload_spread_sheet(
 
 def upload_appsheet(general_info: pd.DataFrame, ranked_dfs: List[pd.DataFrame]) -> None:
     """Upload NGO rankings to AppSheet (2 years ago from current date)."""
-    credentials = authenticate()
-    prefix = "ngo_ranking_"
     target_year = datetime.now().year - 2
-    
-    publish_sheet_values = _get_publish_sheet_values(general_info, ranked_dfs, sheet_type="appsheet")
-    ranks = publish_sheet_values[target_year]
-    
+    publish_sheet_values = _get_publish_sheet_values(
+        general_info, ranked_dfs, sheet_type="appsheet"
+    )
+    ranks = publish_sheet_values.get(target_year)
+    if not ranks:
+        raise ValueError(f"No AppSheet ranking rows for year {target_year}")
+
     logger.info(f"Uploading AppSheet data for year {target_year}")
-    write_to_sheet(credentials, environ["APPSHEET_SPREADSHEET_ID"], f"{prefix}appsheet", ranks)
+    write_to_sheet(authenticate(), environ["APPSHEET_SPREADSHEET_ID"], "ngo_ranking_appsheet", ranks)

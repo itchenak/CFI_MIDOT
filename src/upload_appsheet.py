@@ -21,8 +21,7 @@ def run_upload_appsheet() -> None:
     ranked_dfs = [pd.read_csv(f) for f in sorted(glob(str(DATA_DIR / f"{RANKED_FNAME}_*.csv")))]
     
     if not ranked_dfs:
-        logger.error("No ranked data found!")
-        return
+        raise FileNotFoundError(f"No ranked CSV files in {DATA_DIR} for {RANKED_FNAME}")
     
     general_info = pd.read_csv(DATA_DIR / "NgoGeneralInfo.csv")
     upload_appsheet(general_info, ranked_dfs)
