@@ -16,15 +16,15 @@ SPIDER_MODULES = ["scrapers.cfi_midot_scrapy.spiders"]
 NEWSPIDER_MODULE = "scrapers.cfi_midot_scrapy.spiders"
 
 
-# Pretend to be a real browser so the site doesn't block based on User-Agent
-USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+# Identify the project honestly; use the public interface and respect access restrictions.
+USER_AGENT = "CFI-MIDOT/1.0 (+https://github.com/itchenak/CFI_MIDOT)"
 
 FEED_EXPORT_ENCODING = "utf-8"
 
 # Configure maximum concurrent requests performed by Scrapy (default: 16)
 CONCURRENT_REQUESTS = 64
 # Obey robots.txt rules
-ROBOTSTXT_OBEY = False
+ROBOTSTXT_OBEY = True
 
 # Minimum delay (seconds) between consecutive requests to the same domain.
 # RANDOMIZE_DOWNLOAD_DELAY adds 0.5x–1.5x jitter on top of this value.
@@ -39,13 +39,12 @@ AUTOTHROTTLE_ENABLED = True
 AUTOTHROTTLE_START_DELAY = 2
 AUTOTHROTTLE_MAX_DELAY = 30
 AUTOTHROTTLE_TARGET_CONCURRENCY = 32
-AUTOTHROTTLE_DEBUG = True
+AUTOTHROTTLE_DEBUG = False
 
 RETRY_ENABLED = True
 RETRY_TIMES = 3
-# Do NOT retry 403 — it means the site is actively blocking you;
-# retrying just makes the ban worse.
-RETRY_HTTP_CODES = [500, 502, 503, 504, 408, 429]
+# Access refusals and 429 must stop the crawl rather than being retried.
+RETRY_HTTP_CODES = [500, 502, 503, 504, 408]
 # ----
 # Configure a delay for requests for the same website (default: 0)
 # See https://docs.scrapy.org/en/latest/topics/settings.html#download-delay
@@ -59,7 +58,7 @@ RETRY_HTTP_CODES = [500, 502, 503, 504, 408, 429]
 COOKIES_ENABLED = True
 
 # Disable Telnet Console (enabled by default)
-# TELNETCONSOLE_ENABLED = False
+TELNETCONSOLE_ENABLED = False
 
 # Browser-like headers so the site doesn't flag requests as bots
 DEFAULT_REQUEST_HEADERS = {

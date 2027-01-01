@@ -29,10 +29,11 @@ class GuideStarMultiCSVExporter(object):
 
     def open_spider(self, spider):
         # Ensure data directory exists
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        
+        output_dir = getattr(spider, "output_dir", None) or DATA_DIR
+        output_dir.mkdir(parents=True, exist_ok=True)
+
         self.files = dict(
-            [(name, open(DATA_DIR / f"{name}.csv", "w+b")) for name in self.defined_items]
+            [(name, open(output_dir / f"{name}.csv", "w+b")) for name in self.defined_items]
         )
         self.exporters = dict(
             [(name, CsvItemExporter(self.files[name])) for name in self.defined_items]

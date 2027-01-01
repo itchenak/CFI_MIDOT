@@ -46,6 +46,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: build
     steps:
+      # Reuse the committed coverage baseline, like the weekly pipeline.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download Docker image
         uses: actions/download-artifact@v4
         with:

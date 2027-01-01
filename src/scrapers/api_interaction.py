@@ -31,15 +31,18 @@ def download_registered_ngos_ids() -> List[int]:
     }
 
     # Make the POST request to the API
-    response = requests.post(url, json=payload)
+    response = requests.post(url, json=payload, timeout=60)
 
     # Check if the request was successful
     if response.status_code == 200:
         # Parse the JSON response to extract NGO IDs
         data = response.json()
+        if not data.get("success"):
+            raise RuntimeError("Government NGO registry returned an unsuccessful result")
         records = data.get("result", {}).get("records", [])
+        if not records:
+            raise RuntimeError("Government NGO registry returned no records")
         # Convert the IDs to integers and return as a list
         return [int(record["מספר עמותה"]) for record in records]
     else:
-        logger.error(f"Request failed with status code {response.status_code}")
-        return []
+        raise RuntimeError(f"Government NGO registry HTTP {response.status_code}")

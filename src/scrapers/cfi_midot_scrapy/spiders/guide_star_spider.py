@@ -1,9 +1,11 @@
 import json
 import logging
-import re
-from typing import Callable, Iterator, Union
+from pathlib import Path
+from typing import Iterator, Union
 
 import scrapy
+from scrapy.exceptions import CloseSpider
+
 from scrapers.cfi_midot_scrapy.items import NgoInfo
 from scrapers.cfi_midot_scrapy.items_loaders import (
     RESOURCE_NAME_TO_METHOD_NAME,
@@ -15,145 +17,180 @@ logger = logging.getLogger(__name__)
 HEADERS = {
     "X-User-Agent": "Visualforce-Remoting",
     "Origin": "https://www.guidestar.org.il",
-    "Accept-Encoding": "gzip, deflate, br",
-    "Accept-Language": "en-US,en;q=0.9,he;q=0.8",
-    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/96.0.4664.93 Safari/537.36",
     "Content-Type": "application/json",
-    "Accept": "*/*",
+    "Accept": "application/json",
     "X-Requested-With": "XMLHttpRequest",
-    "Connection": "keep-alive",
 }
 
 
-def _get_csrf(page_text):
-    csrf_re = re.compile(
-        r'\{"name":"getUserInfo","len":0,"ns":"","ver":43\.0,"csrf":"([^"]+)"\}'
-    )
-    return "VmpFPSxNakF4T0Mwd05DMHhNMVF3TnpvMU16b3lOaTR5TkRGYSxyWk4waExQQ09WeTJJNnVPMWJuV3IzLFpXWTNaRFkz"
-    csrf, *_ = csrf_re.findall(page_text)
-    return csrf
+class GuideStarProtocolError(ValueError):
+    """The public GuideStar page or response no longer matches the contract."""
 
 
-def _get_vid(page_text):
-    csrf_re = re.compile(r'RemotingProviderImpl\(\{"vf":\{"vid":"([^"]+)"')
-    csrf, *_ = csrf_re.findall(page_text)
-    return csrf
+def generate_body_payload(resources: list[str], page_text: str, ngo_id: int) -> list[dict]:
+    """Use the public page's current per-method Visualforce metadata.
+
+    The site's own client prepends a language options object (Hebrew is null).
+    Required context is provided by the page for each public method and is never
+    hardcoded or logged. Fail closed if method arity/metadata changes.
+    """
+    marker = "RemotingProviderImpl("
+    try:
+        start = page_text.index(marker) + len(marker)
+        provider, _ = json.JSONDecoder().raw_decode(page_text[start:])
+        vid = provider["vf"]["vid"]
+        methods = provider["actions"]["GSTAR_Ctrl"]["ms"]
+        if not vid or not isinstance(methods, list):
+            raise ValueError("Missing public remoting metadata")
+        result = []
+        for index, resource in enumerate(resources):
+            name = RESOURCE_NAME_TO_METHOD_NAME[resource]
+            matches = [m for m in methods if m.get("name") == name]
+            if len(matches) != 1 or matches[0].get("len") != 2:
+                raise ValueError(f"Unexpected method signature: {name}")
+            descriptor = matches[0]
+            ctx = {key: descriptor[key] for key in ("csrf", "ns", "ver", "authorization")}
+            if not ctx["csrf"] or not ctx["authorization"] or not ctx["ver"]:
+                raise ValueError(f"Incomplete context for {name}")
+            ctx["vid"] = vid
+            result.append({
+                "action": "GSTAR_Ctrl", "method": name, "type": "rpc",
+                "tid": 3 + index, "ctx": ctx, "data": [{"lang": None}, ngo_id],
+            })
+        return result
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        # Do not include the raw provider metadata or its tokens in logs.
+        raise GuideStarProtocolError("Invalid public remoting method metadata") from None
 
 
-def generate_body_payload(
-    resources: list[str],
-    page_text: str,
-) -> list[dict]:
-    csrf = _get_csrf(page_text)
-    vid = _get_vid(page_text)
-
-    body_payload: list[dict] = []
-    for resource_num, resource in enumerate(resources):
-        body_payload.append(
-            {
-                "action": "GSTAR_Ctrl",
-                "method": RESOURCE_NAME_TO_METHOD_NAME[resource],
-                "type": "rpc",
-                "tid": 3 + resource_num,
-                "ctx": {"csrf": csrf, "ns": "", "vid": vid, "ver": 39},
-            }
-        )
-    return body_payload
+def validate_response(resources: list[str], response_data: object) -> bool:
+    """Distinguish a protocol error from a legitimate no-data result."""
+    expected = {RESOURCE_NAME_TO_METHOD_NAME[r] for r in resources}
+    if not isinstance(response_data, list) or len(response_data) != len(expected):
+        raise GuideStarProtocolError("Unexpected number/type of remoting results")
+    methods = set()
+    success = True
+    for resource in response_data:
+        if not isinstance(resource, dict) or resource.get("statusCode") != 200:
+            raise GuideStarProtocolError("Remoting returned an application-level error")
+        method = resource.get("method")
+        if method not in expected or method in methods:
+            raise GuideStarProtocolError("Missing or duplicate remoting method result")
+        methods.add(method)
+        result = resource.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("success"), bool):
+            raise GuideStarProtocolError("Missing remoting result success flag")
+        if result["success"] and "result" not in result:
+            raise GuideStarProtocolError("Missing remoting result payload")
+        success = success and result["success"]
+    return success
 
 
 def _parse_ngo_ids(ngo_ids: Union[list[int], str]) -> list[int]:
-    try:
-        if isinstance(ngo_ids, str):
-            return [int(ngo_id) for ngo_id in ngo_ids.split(",")]
-        elif isinstance(ngo_ids, list):
-            return list(map(int, ngo_ids))
-    except ValueError as err:
-        raise ValueError(f"Could not parse ngo ids from argument: {ngo_ids}") from err
+    values = ngo_ids.split(",") if isinstance(ngo_ids, str) else ngo_ids
+    result = list(dict.fromkeys(map(int, values)))
+    if not result:
+        raise ValueError("No NGO IDs provided")
+    return result
 
 
 class GuideStarSpider(scrapy.Spider):
     name = "guidestar"
-    # URL to get ngo data
     ngo_xml_data_url = "https://www.guidestar.org.il/apexremote"
+    resources = ["general_info", "financial_info"]
+    max_consecutive_protocol_errors = 5
+    max_probe_requests = 5
 
-    # NGO resources to be scraped
-    resources = [
-        "general_info",
-        "financial_info",
-        # "top_earners_info",
-    ]
-
-    def __init__(self, ngo_ids: Union[list[int], str], **kwargs) -> None:
-        self.ngo_ids = _parse_ngo_ids(ngo_ids)
+    def __init__(self, ngo_ids: Union[list[int], str], output_dir=None, **kwargs):
         super().__init__(**kwargs)
+        self.ngo_ids = _parse_ngo_ids(ngo_ids)
+        self.output_dir = Path(output_dir) if output_dir else None
+        self.consecutive_protocol_errors = 0
+        self.probe_attempts = 0
 
-    def request(self, url: str, ngo_id: int, callback: Callable) -> scrapy.Request:
-        request = scrapy.Request(url=url, callback=callback, meta={"ngo_id": ngo_id})
-
-        # Mutates headers
-        HEADERS["Referer"] = url
-        # Set user agenet to avoid 403
-        request.headers["User-Agent"] = HEADERS["User-Agent"]
-
-        return request
-
-    def start_requests(self) -> Iterator[scrapy.Request]:
-        ngo_id = self.ngo_ids[0]
-        # Used to build body_payload for ngo_data request
-        helper_page_url = f"https://www.guidestar.org.il/organization/{ngo_id}"
-
-        yield self.request(
-            url=helper_page_url,
-            ngo_id=ngo_id,
-            callback=self.scrape_xml_data,
+    async def start(self):
+        first = self.ngo_ids[0]
+        self.helper_url = f"https://www.guidestar.org.il/organization/{first}"
+        yield scrapy.Request(
+            url=self.helper_url, callback=self.scrape_xml_data,
+            errback=self.request_failed, meta={"ngo_id": first, "probe": True},
         )
 
     def scrape_xml_data(self, helper_page_response) -> Iterator[scrapy.Request]:
-        body_payload = generate_body_payload(
-            self.resources, helper_page_response.text
-        )
-        meta = helper_page_response.meta
-        for ngo_id in self.ngo_ids:
-            for payload in body_payload:
-                payload["data"] = [ngo_id]
-            meta["ngo_id"] = ngo_id
-            
-            yield scrapy.Request(
-                url=self.ngo_xml_data_url,
-                method="POST",
-                body=json.dumps(body_payload),
-                headers=HEADERS,
-                callback=self.parse,
-                meta=helper_page_response.meta,
+        try:
+            # Build and validate one request only before scheduling the full crawl.
+            self.payload_template = generate_body_payload(
+                self.resources, helper_page_response.text, self.ngo_ids[0]
             )
-
-    def parse(self, response, **kwargs) -> Iterator[NgoInfo | dict]:
-        """Parse NGO data from response"""
-        ngo_id = response.meta["ngo_id"]
-        logger.debug("Starting Parsing of xml_data for: %s", ngo_id)
-        ngo_scraped_data = response.json()
-        if not self._validate_all_resources_arrived_successfully(ngo_scraped_data, ngo_id):
+        except GuideStarProtocolError as exc:
+            self._protocol_failure(helper_page_response.meta, str(exc))
             return
-        ngo_info_item = load_ngo_info(ngo_id, ngo_scraped_data)
-        logger.debug("Finish Parsing xml_data for: %s", ngo_id)
+        yield self._ngo_request(self.ngo_ids[0], probe=True)
 
-        yield ngo_info_item
+    def _ngo_request(self, ngo_id: int, *, probe: bool = False) -> scrapy.Request:
+        # Independent body and meta for every scheduled NGO; no shared mutation.
+        payload = [
+            {**resource, "data": [{"lang": None}, ngo_id]}
+            for resource in self.payload_template
+        ]
+        return scrapy.Request(
+            url=self.ngo_xml_data_url, method="POST", body=json.dumps(payload),
+            headers={**HEADERS, "Referer": self.helper_url},
+            callback=self.parse, errback=self.request_failed,
+            meta={"ngo_id": ngo_id, "probe": probe},
+        )
 
-    def _validate_all_resources_arrived_successfully(
-        self, ngo_scraped_data: list[dict], ngo_id: int
-    ) -> None:
+    def _protocol_failure(self, meta, reason: str):
+        self.crawler.stats.inc_value("guidestar/protocol_errors")
+        self.consecutive_protocol_errors += 1
+        logger.error("GuideStar request failed for NGO %s: %s", meta["ngo_id"], reason)
+        if meta.get("probe") or self.consecutive_protocol_errors >= self.max_consecutive_protocol_errors:
+            raise CloseSpider("guidestar_protocol_failure")
 
-        if len(ngo_scraped_data) != len(self.resources):
-            raise Exception("Not all resources scraped for ngo")
+    def request_failed(self, failure):
+        response = getattr(failure.value, "response", None)
+        reason = f"HTTP {response.status}" if response is not None else type(failure.value).__name__
+        if response is not None and response.status in (401, 403, 429):
+            logger.error("GuideStar denied or rate-limited the request: %s", reason)
+            raise CloseSpider("guidestar_access_or_rate_limit")
+        self._protocol_failure(failure.request.meta, reason)
 
-        for scraped_resource in ngo_scraped_data:
-            if scraped_resource["statusCode"] != 200:
-                raise Exception(
-                    f"Failed to scrap ngo: {ngo_id}, Returned status code: {scraped_resource['statusCode']}"
-                )
-            if not scraped_resource["result"]["success"]:
-                logger.warning(
-                    f"Failed to scrap ngo: {ngo_id}. Failed to get one or more malkar resources"
-                )
-                return False
-        return True
+    def parse(self, response, **kwargs) -> Iterator[NgoInfo | dict | scrapy.Request]:
+        ngo_id = response.meta["ngo_id"]
+        try:
+            response_data = response.json()
+            usable = validate_response(self.resources, response_data)
+            item = None
+            if usable:
+                values = {r["method"]: r["result"]["result"] for r in response_data}
+                general = values[RESOURCE_NAME_TO_METHOD_NAME["general_info"]]
+                finances = values[RESOURCE_NAME_TO_METHOD_NAME["financial_info"]]
+                if not general or not finances:
+                    item = {"ngo_id": ngo_id}
+                elif not isinstance(general, dict) or not isinstance(finances, list):
+                    raise GuideStarProtocolError("Unexpected NGO data payload type")
+                else:
+                    item = load_ngo_info(ngo_id, response_data)
+        except (GuideStarProtocolError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            # Avoid logging raw response bodies or potentially sensitive auth metadata.
+            reason = str(exc) if isinstance(exc, GuideStarProtocolError) else type(exc).__name__
+            self._protocol_failure(response.meta, reason)
+            return
+
+        self.consecutive_protocol_errors = 0
+        self.crawler.stats.inc_value("guidestar/valid_responses")
+        if item is not None:
+            yield item
+        else:
+            self.crawler.stats.inc_value("guidestar/no_data_responses")
+        # Require at least one complete, qualifying item before fanout. Normal
+        # no-data NGOs are expected, so try a bounded number of distinct probes.
+        if response.meta.get("probe"):
+            self.probe_attempts += 1
+            if isinstance(item, NgoInfo) and item.general_info and item.financial_info:
+                for next_id in self.ngo_ids[self.probe_attempts:]:
+                    yield self._ngo_request(next_id)
+            elif self.probe_attempts < min(self.max_probe_requests, len(self.ngo_ids)):
+                yield self._ngo_request(self.ngo_ids[self.probe_attempts], probe=True)
+            else:
+                raise CloseSpider("guidestar_no_usable_probe_data")
